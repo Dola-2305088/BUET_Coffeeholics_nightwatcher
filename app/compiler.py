@@ -4,6 +4,7 @@ Only rule texts from the ruleset are sent to the model, never customer memos or 
 event data. Results are cached by text, so the same text is compiled once per process.
 """
 import asyncio
+import time
 import json
 import os
 import re
@@ -29,7 +30,9 @@ PROVIDER = os.environ.get("NW_PROVIDER") or ("anthropic" if os.environ.get("ANTH
 MODEL = os.environ.get("NW_MODEL") or ("" if PROVIDER == "gemini" else "claude-opus-5-5")
 EFFORT = os.environ.get("NW_EFFORT", "low")
 CALL_TIMEOUT = float(os.environ.get("NW_LLM_TIMEOUT", "20"))
-THINKING = os.environ.get("NW_THINKING", "LOW")  # Gemini 3.x thinking level: MINIMAL, LOW, MEDIUM, HIGH
+THINKING = os.environ.get("NW_THINKING", "LOW")
+CHUNK = int(os.environ.get("NW_CHUNK", "10"))  # rules per compile call
+HEDGE_AFTER = float(os.environ.get("NW_HEDGE_AFTER", "60"))  # seconds before also asking the next model  # Gemini 3.x thinking level: MINIMAL, LOW, MEDIUM, HIGH
 
 REFERENCE = (Path(__file__).parent / "rule_language.txt").read_text(encoding="utf-8")
 KEYWORDS = sorted(EVENT_FIELDS) + sorted(BUILTINS) + sorted(FEATURES)
@@ -128,23 +131,45 @@ def _version_key(name):
 _gemini_models: list[str] = []
 
 
+_discover_lock = None
+_cooldown: dict[str, float] = {}  # model -> time until which it is skipped (rate-limited / gone)
+
+
 async def _gemini_candidates(client):
-    """Models to try, best first: NW_MODEL if set, then available Flash models, newest stable first."""
+    """Models to try, best first: NW_MODEL if set, then available Flash models, newest stable first.
+    Discovered once per process (concurrent callers wait for the same discovery)."""
+    global _discover_lock
     if _gemini_models:
         return _gemini_models
+    if _discover_lock is None:
+        _discover_lock = asyncio.Lock()
+    async with _discover_lock:
+        if _gemini_models:
+            return _gemini_models
+        return await _discover(client)
+
+
+async def _discover(client):
     names = []
     try:
         async for m in await client.aio.models.list():
             actions = getattr(m, "supported_actions", None) or []
             short = (m.name or "").split("/")[-1]
             if "generateContent" in actions and "flash" in short and not re.search(
-                    r"lite|image|tts|audio|live|embed|thinking|exp|omni", short):
+                    r"image|tts|audio|live|embed|thinking|exp|omni", short):
                 names.append(short)
     except Exception as e:
         print("model list failed:", repr(e)[:200])
-    stable = sorted((n for n in names if "preview" not in n), key=_version_key, reverse=True)
-    preview = sorted((n for n in names if "preview" in n), key=_version_key, reverse=True)
-    order = ([MODEL] if MODEL else []) + stable + preview + ["gemini-2.5-flash"]
+    # Each model has its own free daily quota, so every Flash model is a fallback. Full Flash first
+    # (most accurate), then previews, then Flash-Lite as a last resort.
+    full = [n for n in names if "lite" not in n]
+    lite = [n for n in names if "lite" in n]
+    stable = sorted((n for n in full if "preview" not in n), key=_version_key, reverse=True)
+    preview = sorted((n for n in full if "preview" in n), key=_version_key, reverse=True)
+    lite = sorted(lite, key=lambda n: ("preview" in n, [-x for x in _version_key(n)]))
+    order = ([MODEL] if MODEL else []) + stable + preview + lite
+    if not order:
+        order = ["gemini-3.6-flash", "gemini-3.5-flash"]
     seen = []
     for n in order:
         if n not in seen:
@@ -169,36 +194,73 @@ async def warmup():
             print("warmup failed:", repr(e)[:200])
 
 
-async def _ask_gemini(user):
-    """Try each candidate model; on overload / rate limit / not found, fall through to the next one.
-    The model that worked moves to the front for next time."""
+async def _call_gemini(name, user):
     types = _gtypes
     client = _gemini_client()
-    models = await _gemini_candidates(client)
-    last = None
-    for name in list(models):
-        try:
-            cfg = dict(system_instruction=SYSTEM, temperature=0, response_mime_type="application/json")
-            if not name.startswith("gemini-2"):
-                cfg["thinking_config"] = types.ThinkingConfig(thinking_level=THINKING)  # less thinking = faster
-            try:
-                resp = await asyncio.wait_for(client.aio.models.generate_content(
-                    model=name, contents=user, config=types.GenerateContentConfig(**cfg)), CALL_TIMEOUT)
-            except Exception as e:
-                if "thinking" not in str(e).lower() or "thinking_config" not in cfg:
-                    raise
-                cfg.pop("thinking_config")  # model doesn't accept a thinking level: retry plainly
-                resp = await asyncio.wait_for(client.aio.models.generate_content(
-                    model=name, contents=user, config=types.GenerateContentConfig(**cfg)), CALL_TIMEOUT)
-            if models[0] != name:
-                models.remove(name)
-                models.insert(0, name)
-            print("compiled with", name)
-            return resp.text or ""
-        except Exception as e:
-            last = e
-            print(f"model {name} failed:", repr(e)[:200])
-    raise CompileError(f"all Gemini models failed: {last!r}"[:300])
+    cfg = dict(system_instruction=SYSTEM, temperature=0, response_mime_type="application/json")
+    if not name.startswith("gemini-2"):
+        cfg["thinking_config"] = types.ThinkingConfig(thinking_level=THINKING)  # less thinking = faster
+    try:
+        resp = await asyncio.wait_for(client.aio.models.generate_content(
+            model=name, contents=user, config=types.GenerateContentConfig(**cfg)), CALL_TIMEOUT)
+    except Exception as e:
+        if "thinking" not in str(e).lower() or "thinking_config" not in cfg:
+            raise
+        cfg.pop("thinking_config")  # model doesn't accept a thinking level: retry plainly
+        resp = await asyncio.wait_for(client.aio.models.generate_content(
+            model=name, contents=user, config=types.GenerateContentConfig(**cfg)), CALL_TIMEOUT)
+    text = resp.text or ""
+    _extract_json(text)  # a reply that isn't JSON counts as a failure of this model
+    return text
+
+
+async def _ask_gemini(user):
+    """Hedged call: start on the best model; if it has not answered within HEDGE_AFTER seconds, or it
+    fails (overloaded, rate-limited, bad output), also start the next model. First good answer wins,
+    and its model moves to the front of the list."""
+    all_models = await _gemini_candidates(_gemini_client())
+    now = time.monotonic()
+    models = [m for m in all_models if _cooldown.get(m, 0) <= now] or list(all_models)
+    tasks, errors, idx = {}, [], 0
+
+    def launch():
+        nonlocal idx
+        name = models[idx]
+        idx += 1
+        tasks[asyncio.ensure_future(_call_gemini(name, user))] = name
+
+    launch()
+    try:
+        while tasks:
+            can_hedge = idx < len(models)
+            done, _ = await asyncio.wait(list(tasks), timeout=HEDGE_AFTER if can_hedge else None,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                launch()  # slow: hedge with the next model
+                continue
+            for t in done:
+                name = tasks.pop(t)
+                if t.exception() is None:
+                    if name in all_models and all_models[0] != name:
+                        all_models.remove(name)
+                        all_models.insert(0, name)
+                    print("compiled with", name)
+                    return t.result()
+                msg = str(t.exception())
+                if "PerDay" in msg or "per day" in msg:
+                    _cooldown[name] = time.monotonic() + 3600  # daily quota used up: skip for an hour
+                elif "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+                    _cooldown[name] = time.monotonic() + 60   # rate-limited: rest this model for a minute
+                elif "404" in msg or "NOT_FOUND" in msg:
+                    _cooldown[name] = time.monotonic() + 3600  # not available to this key
+                errors.append(f"{name}: {t.exception()!r}"[:200])
+                print("model failed:", errors[-1])
+            if idx < len(models):
+                launch()  # a model failed: try the next one right away
+        raise CompileError(("all Gemini models failed: " + " | ".join(errors))[:600])
+    finally:
+        for t in tasks:
+            t.cancel()
 
 
 async def _ask_anthropic(user):
@@ -219,7 +281,7 @@ async def _compile_batch(items):
     user = "Rules:\n" + json.dumps([{"id": i, "text": t} for i, t in items], ensure_ascii=False, indent=1)
     ask = _ask_gemini if PROVIDER == "gemini" else _ask_anthropic
     last = None
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             out = _extract_json(await ask(user))
             by_id = {r.get("id"): r for r in out.get("rules", []) if isinstance(r, dict)}
@@ -246,8 +308,14 @@ async def compile_ruleset(rs):
     """Returns list of {id, priority, enabled, compiled}. Raises CompileError on any failure.
     Disabled rules are not compiled (they are skipped completely)."""
     enabled = [r for r in (rs.get("rules") or []) if r.get("enabled")]
-    todo = [(r["id"], r["text"]) for r in enabled if r["text"] not in _cache]
+    todo = list(dict.fromkeys(r["text"] for r in enabled if r["text"] not in _cache))
     if todo:
-        _cache.update(await _compile_batch(todo))
+        # Small calls in parallel (up to CHUNK rules each): much lower latency than one big call, while
+        # big rulesets still use few requests (free-tier per-minute limits). Rate-limited calls fall over
+        # to the next model and are retried with backoff in _compile_batch.
+        chunks = [todo[i:i + CHUNK] for i in range(0, len(todo), CHUNK)]
+        results = await asyncio.gather(*(_compile_batch([(f"R{j}", t) for j, t in enumerate(c)]) for c in chunks))
+        for res in results:
+            _cache.update(res)
     return [dict(id=r["id"], priority=r["priority"], enabled=True, compiled=_cache[r["text"]])
             for r in enabled]

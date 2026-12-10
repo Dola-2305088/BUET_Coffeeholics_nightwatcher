@@ -18,7 +18,7 @@ def err(status, code):
     return JSONResponse({"error": code}, status_code=status)
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])  # HEAD for uptime monitors
 async def health():
     return {"status": "ok"}
 
