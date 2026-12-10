@@ -55,6 +55,8 @@ async def decide(request: Request):
 
 @app.on_event("startup")
 async def _janitor():
+    from . import compiler
+    asyncio.ensure_future(compiler.warmup())
     async def loop():
         while True:
             await asyncio.sleep(600)

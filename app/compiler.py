@@ -11,6 +11,18 @@ from pathlib import Path
 
 from .features import FEATURES, BUILTINS, EVENT_FIELDS
 
+# Import the SDKs at startup, not inside a request: on a small instance (0.1 CPU) importing google.genai
+# takes seconds and would block the event loop, so the 8 s response deadline timers could not fire.
+try:
+    from google import genai as _genai
+    from google.genai import types as _gtypes
+except ImportError:  # only needed for the Gemini provider
+    _genai = _gtypes = None
+try:
+    import anthropic as _anthropic
+except ImportError:
+    _anthropic = None
+
 # Provider: "gemini" (free tier available) or "anthropic". Picked from whichever key is set.
 PROVIDER = os.environ.get("NW_PROVIDER") or ("anthropic" if os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("GEMINI_API_KEY") else "gemini")
 # Gemini: if NW_MODEL is not set, the newest available "flash" model is picked at first use.
@@ -142,14 +154,26 @@ async def _gemini_candidates(client):
     return _gemini_models
 
 
+def _gemini_client():
+    if "g" not in _clients:
+        _clients["g"] = _genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+    return _clients["g"]
+
+
+async def warmup():
+    """Called at server start: create the client and discover models before the first night arrives."""
+    if PROVIDER == "gemini" and _genai is not None and os.environ.get("GEMINI_API_KEY"):
+        try:
+            await _gemini_candidates(_gemini_client())
+        except Exception as e:
+            print("warmup failed:", repr(e)[:200])
+
+
 async def _ask_gemini(user):
     """Try each candidate model; on overload / rate limit / not found, fall through to the next one.
     The model that worked moves to the front for next time."""
-    from google import genai
-    from google.genai import types
-    if "g" not in _clients:
-        _clients["g"] = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-    client = _clients["g"]
+    types = _gtypes
+    client = _gemini_client()
     models = await _gemini_candidates(client)
     last = None
     for name in list(models):
@@ -178,9 +202,8 @@ async def _ask_gemini(user):
 
 
 async def _ask_anthropic(user):
-    import anthropic
     if "a" not in _clients:
-        _clients["a"] = anthropic.AsyncAnthropic(timeout=CALL_TIMEOUT, max_retries=1)
+        _clients["a"] = _anthropic.AsyncAnthropic(timeout=CALL_TIMEOUT, max_retries=1)
     resp = await _clients["a"].messages.create(
         model=MODEL, max_tokens=8000,
         system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
