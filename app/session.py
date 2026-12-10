@@ -11,8 +11,8 @@ from .validate import MONEY_IN, MONEY_OUT
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 # Every /decide must answer within 8 s of arrival. Deadlines are measured from when the request arrived.
-ACK_DEADLINE = 7.0    # SESSION_START / RULES_UPDATE: ACK by then even if compilation is still running
-MONEY_DEADLINE = 7.3  # money events: wait for a still-compiling ruleset at most until then
+ACK_DEADLINE = 6.0    # SESSION_START / RULES_UPDATE: ACK by then even if compilation is still running
+MONEY_DEADLINE = 6.3  # money events: wait for a still-compiling ruleset at most until then
 
 
 def canon(ev):
