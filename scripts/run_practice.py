@@ -49,6 +49,7 @@ def compare(exp_status, exp, status, got):
 def run_night(base, path):
     night = json.load(open(path))
     sid = f"{night.get('night','N')}-{uuid.uuid4().hex[:8]}"
+    print("session_id:", sid)
     dels = night["deliveries"]
     ooo_orders = [w.get("order") for w in night.get("waves", []) if w.get("kind") == "ooo"]
     passed = failed = 0

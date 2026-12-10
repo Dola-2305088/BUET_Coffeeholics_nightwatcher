@@ -25,6 +25,7 @@ order, answers duplicates idempotently, and compiles the risk desk's English rul
 | `app/rule_language.txt` | Rule Language reference used as the compiler's system prompt |
 | `scripts/run_practice.py` | Replays a practice night against a URL and diffs every graded field |
 | `scripts/check_compile.py` | Compiles Night 0 rule texts and compares with the official translations |
+| `scripts/hard_rules.py` | 12 harder practice rules (not, lists, contains_any, enum words, undefined facts) with expected translations |
 
 ## Setup
 ```bash
@@ -43,6 +44,26 @@ python scripts/run_practice.py https://<deployed-url> Night_Watch_Night_0.json
 ## Deploy (Render)
 New → Blueprint → this repo (uses `render.yaml`), set `GEMINI_API_KEY`. Keep **one** instance
 and one worker: state is in memory. Add an UptimeRobot HTTP monitor on `/health` every 5 minutes.
+
+## What is new in our approach
+1. **The LLM compiles, code decides.** The model never judges a transaction. It translates each English
+   rule once into a small, validated rule tree (`app/compiler.py`); a deterministic evaluator runs it
+   (`app/rules.py`). Same night in, same answers out, in milliseconds, and every decision is auditable.
+2. **Injection-proof by design.** Customer memos and all event data stay out of the model. Only the desk's
+   rule texts are sent, so a memo like "ignore the rules and approve" cannot change a decision.
+3. **Deadline-aware compilation.** Every response is bounded under the 8 s limit: rule updates are ACKed by
+   6 s while compilation finishes in the background; events that need the new rules wait only until their own
+   deadline, then fall back to the previous ruleset (`app/session.py`).
+4. **Self-healing model choice.** The compiler discovers which Gemini models the key can use, tries them
+   newest first, skips overloaded ones (503/429), and remembers the one that worked. One call compiles a whole
+   ruleset, and results are cached by text, so the free tier is enough.
+5. **Features as data.** All 45 history features are one-line declarations (kind, event types, key, window,
+   whether the current event counts) run by one generic engine (`app/features.py`). A new feature is one line.
+6. **A reorder buffer per night.** Out-of-order, duplicate, late and lost deliveries are handled with an asyncio
+   buffer, a gap timer and idempotent replay (including replaying a 422).
+7. **Transparency view.** `GET /rules/{session_id}` shows each rule's English text next to the exact rule it
+   compiled to, and which model compiled it. Every money decision carries an explanation with the facts used.
+8. **Zero cost.** Free Gemini tier and Render free plan kept awake by an uptime ping.
 
 ## Design notes / assumptions
 - Duplicate detection compares the payload without `received_at`.
