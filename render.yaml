@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: night-watch
+    runtime: python
+    plan: starter            # free tier sleeps after 15 min idle; grading runs 48 h
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: NW_MODEL
+        value: claude-opus-5-5
+      - key: PYTHON_VERSION
+        value: 3.12.7
