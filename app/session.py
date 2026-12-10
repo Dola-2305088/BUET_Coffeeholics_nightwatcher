@@ -10,7 +10,9 @@ from .timeutil import parse_ts, DHAKA
 from .validate import MONEY_IN, MONEY_OUT
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
-COMPILE_WAIT = 6.0  # seconds a RULES_UPDATE/SESSION_START waits for compilation before ACKing anyway
+# Every /decide must answer within 8 s of arrival. Deadlines are measured from when the request arrived.
+ACK_DEADLINE = 7.0    # SESSION_START / RULES_UPDATE: ACK by then even if compilation is still running
+MONEY_DEADLINE = 7.3  # money events: wait for a still-compiling ruleset at most until then
 
 
 def canon(ev):
@@ -27,17 +29,19 @@ class RulesetSlot:
         self.previous = previous
         self.task = asyncio.ensure_future(compiler.compile_ruleset(raw))
 
-    async def resolve(self, timeout):
-        """Rules to use: compiled list; or, if compilation failed, the previous slot's rules."""
+    async def resolve(self, deadline):
+        """Rules to use: this ruleset once compiled; if compilation failed, or is still running at the
+        deadline, the previous ruleset (or no rules with this ruleset's default at night start)."""
         try:
-            rules = await asyncio.wait_for(asyncio.shield(self.task), timeout)
+            rules = await asyncio.wait_for(asyncio.shield(self.task), max(0.0, deadline - time.monotonic()))
             return order_rules(rules), self.default
         except asyncio.TimeoutError:
-            raise
+            print("ruleset still compiling at deadline; using previous ruleset")
         except Exception:
-            if self.previous is None:
-                return [], self.default  # failed SESSION_START: no rules, ruleset default
-            return await self.previous.resolve(timeout)
+            pass
+        if self.previous is None:
+            return [], self.default
+        return await self.previous.resolve(deadline)
 
 
 class Session:
@@ -75,21 +79,21 @@ class Session:
             if seq in self.given_up or seq < self.next_seq:
                 return 409, {"error": "STALE_SEQ"}
             if seq in self.pending:
-                pc, _, fut = self.pending[seq]
+                pc, _, fut, _ = self.pending[seq]
                 if pc != c:
                     return 409, {"error": "PAYLOAD_MISMATCH"}
             else:
                 fut = asyncio.get_running_loop().create_future()
-                self.pending[seq] = (c, ev, fut)
+                self.pending[seq] = (c, ev, fut, time.monotonic())
                 await self._pump()
         return await fut
 
     async def _pump(self):
         """Process every event that is next in line. Caller holds the lock."""
         while self.next_seq in self.pending:
-            c, ev, fut = self.pending.pop(self.next_seq)
+            c, ev, fut, arrived = self.pending.pop(self.next_seq)
             try:
-                st, body = await self._process(ev)
+                st, body = await self._process(ev, arrived)
             except Exception as e:  # never let one event kill the night
                 st, body = 200, dict(ACK)
                 print("process error", self.sid, ev.get("seq"), repr(e))
@@ -110,19 +114,19 @@ class Session:
             await self._pump()
 
     # ---------- processing ----------
-    async def _process(self, ev):
+    async def _process(self, ev, arrived):
         t = ev["type"]
         ts = parse_ts(ev["ts"])
         if t == "SESSION_START":
             self.rules = RulesetSlot(ev["config"]["rules"], None)
-            res = await self._ack_after_compile()
+            res = await self._ack_after_compile(arrived + ACK_DEADLINE)
         elif t == "RULES_UPDATE":
             self.rules = RulesetSlot(ev["rules"], self.rules)
-            res = await self._ack_after_compile()
+            res = await self._ack_after_compile(arrived + ACK_DEADLINE)
         elif t in MONEY_IN:
             res = self._money_in(ev)
         elif t in MONEY_OUT:
-            res = await self._money_out(ev, ts)
+            res = await self._money_out(ev, ts, arrived + MONEY_DEADLINE)
         elif t == "ANALYST_VERDICT":
             self._verdict(ev)
             res = (200, dict(ACK))
@@ -132,10 +136,10 @@ class Session:
         self.events_by_seq[ev["seq"]] = ev
         return res
 
-    async def _ack_after_compile(self):
+    async def _ack_after_compile(self, deadline):
         slot = self.rules
         try:
-            await asyncio.wait_for(asyncio.shield(slot.task), COMPILE_WAIT)
+            await asyncio.wait_for(asyncio.shield(slot.task), max(0.0, deadline - time.monotonic()))
         except asyncio.TimeoutError:
             return 200, dict(ACK)  # still compiling: later events wait for it
         except Exception as e:
@@ -150,7 +154,7 @@ class Session:
                      "balance_after": self.balance[acct], "facts": {},
                      "explanation": f"Credit of {ev['amount']} Taka; money coming in is always approved."}
 
-    async def _money_out(self, ev, ts):
+    async def _money_out(self, ev, ts, deadline):
         acct, amt = ev["account_id"], ev["amount"]
         avail = self.balance[acct]
 
@@ -163,10 +167,7 @@ class Session:
         if avail < amt:
             return sys_decline("INSUFFICIENT_FUNDS", f"Available balance {avail} is less than {amt}.")
 
-        try:
-            ordered, default = await self.rules.resolve(7.0)
-        except asyncio.TimeoutError:
-            ordered, default = [], self.rules.default
+        ordered, default = await self.rules.resolve(deadline)
         ctx = {"balance": avail, "confirmed_fraud": self.confirmed_fraud, "history": self.history}
         cache = {}
 

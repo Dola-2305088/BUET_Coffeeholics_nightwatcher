@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile the Night 0 rule texts with the live LLM compiler and compare with the
-official translations in Rule Language §1.7. Needs ANTHROPIC_API_KEY.
+official translations in Rule Language §1.7. Needs GEMINI_API_KEY (free) or ANTHROPIC_API_KEY.
 
 Usage: python scripts/check_compile.py path/to/Night_Watch_Night_0.json
 """
@@ -32,6 +32,7 @@ async def main(path):
         if rs:
             texts += [(r["id"], r["text"]) for r in rs["rules"]]
     bad = 0
+    print("provider:", compiler.PROVIDER, "model:", compiler.MODEL or "(auto)")
     for rid, text in texts:
         t0 = time.time()
         got = await compiler.compile_text(text)

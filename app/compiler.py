@@ -9,13 +9,15 @@ import os
 import re
 from pathlib import Path
 
-import anthropic
-
 from .features import FEATURES, BUILTINS, EVENT_FIELDS
 
-MODEL = os.environ.get("NW_MODEL", "claude-opus-5-5")
+# Provider: "gemini" (free tier available) or "anthropic". Picked from whichever key is set.
+PROVIDER = os.environ.get("NW_PROVIDER") or ("anthropic" if os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("GEMINI_API_KEY") else "gemini")
+# Gemini: if NW_MODEL is not set, the newest available "flash" model is picked at first use.
+MODEL = os.environ.get("NW_MODEL") or ("" if PROVIDER == "gemini" else "claude-opus-5-5")
 EFFORT = os.environ.get("NW_EFFORT", "low")
 CALL_TIMEOUT = float(os.environ.get("NW_LLM_TIMEOUT", "20"))
+THINKING = os.environ.get("NW_THINKING", "LOW")  # Gemini 3.x thinking level: MINIMAL, LOW, MEDIUM, HIGH
 
 REFERENCE = (Path(__file__).parent / "rule_language.txt").read_text(encoding="utf-8")
 KEYWORDS = sorted(EVENT_FIELDS) + sorted(BUILTINS) + sorted(FEATURES)
@@ -24,8 +26,9 @@ SYSTEM = f"""You translate one fraud rule, written in English by a bank's risk d
 JSON rule. Follow the reference below exactly: its conventions (section 1.7) guarantee every
 text has exactly one meaning, and the keyword table (section 2) is the only source of fact names.
 
+You receive one or more rules, each with an id. Translate each rule on its own.
 Output ONLY one JSON object, no prose, no code fences:
-{{"when": <condition>, "then": {{"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": <reason>, "freeze": true|false}}, "stop": true|false}}
+{{"rules": [{{"id": <id>, "when": <condition>, "then": {{"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": <reason>, "freeze": true|false}}, "stop": true|false}}, ...]}}
 <condition> is {{"fact": <keyword>, "op": <op>, "value": <value>}} | {{"all": [...]}} | {{"any": [...]}} | {{"not": <condition>}}.
 ops: eq, neq, gt, gte, lt, lte, in, not_in, contains_any, is_missing (value null).
 reasons: ACCOUNT_TAKEOVER, MULE_ACTIVITY, SOCIAL_ENGINEERING_SCAM, CARD_TESTING, DORMANT_REACTIVATION, NONE.
@@ -53,9 +56,8 @@ REFERENCE DOCUMENT:
 {REFERENCE}
 """
 
-_client = None
+_clients = {}
 _cache: dict[str, dict] = {}
-_inflight: dict[str, asyncio.Future] = {}
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
@@ -65,13 +67,6 @@ REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD
 
 class CompileError(Exception):
     pass
-
-
-def client():
-    global _client
-    if _client is None:
-        _client = anthropic.AsyncAnthropic(timeout=CALL_TIMEOUT, max_retries=1)
-    return _client
 
 
 def _check_cond(c, depth=0):
@@ -101,7 +96,8 @@ def _validate(rule):
         raise CompileError("then")
     th["freeze"] = bool(th.get("freeze")) and th["decision"] == "DECLINE"
     rule["stop"] = bool(rule.get("stop"))
-    return rule
+    return {"when": rule["when"], "then": {"decision": th["decision"], "reason": th["reason"],
+                                           "freeze": th["freeze"]}, "stop": rule["stop"]}
 
 
 def _extract_json(text):
@@ -112,52 +108,123 @@ def _extract_json(text):
     return json.loads(m.group(0))
 
 
-async def _call(text):
-    resp = await client().messages.create(
-        model=MODEL,
-        max_tokens=4000,
+def _version_key(name):
+    nums = [int(x) for x in re.findall(r"\d+", name.split("/")[-1])]
+    return nums
+
+
+_gemini_models: list[str] = []
+
+
+async def _gemini_candidates(client):
+    """Models to try, best first: NW_MODEL if set, then available Flash models, newest stable first."""
+    if _gemini_models:
+        return _gemini_models
+    names = []
+    try:
+        async for m in await client.aio.models.list():
+            actions = getattr(m, "supported_actions", None) or []
+            short = (m.name or "").split("/")[-1]
+            if "generateContent" in actions and "flash" in short and not re.search(
+                    r"lite|image|tts|audio|live|embed|thinking|exp|omni", short):
+                names.append(short)
+    except Exception as e:
+        print("model list failed:", repr(e)[:200])
+    stable = sorted((n for n in names if "preview" not in n), key=_version_key, reverse=True)
+    preview = sorted((n for n in names if "preview" in n), key=_version_key, reverse=True)
+    order = ([MODEL] if MODEL else []) + stable + preview + ["gemini-2.5-flash"]
+    seen = []
+    for n in order:
+        if n not in seen:
+            seen.append(n)
+    _gemini_models.extend(seen)
+    print("Gemini model order:", _gemini_models)
+    return _gemini_models
+
+
+async def _ask_gemini(user):
+    """Try each candidate model; on overload / rate limit / not found, fall through to the next one.
+    The model that worked moves to the front for next time."""
+    from google import genai
+    from google.genai import types
+    if "g" not in _clients:
+        _clients["g"] = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+    client = _clients["g"]
+    models = await _gemini_candidates(client)
+    last = None
+    for name in list(models):
+        try:
+            cfg = dict(system_instruction=SYSTEM, temperature=0, response_mime_type="application/json")
+            if not name.startswith("gemini-2"):
+                cfg["thinking_config"] = types.ThinkingConfig(thinking_level=THINKING)  # less thinking = faster
+            try:
+                resp = await asyncio.wait_for(client.aio.models.generate_content(
+                    model=name, contents=user, config=types.GenerateContentConfig(**cfg)), CALL_TIMEOUT)
+            except Exception as e:
+                if "thinking" not in str(e).lower() or "thinking_config" not in cfg:
+                    raise
+                cfg.pop("thinking_config")  # model doesn't accept a thinking level: retry plainly
+                resp = await asyncio.wait_for(client.aio.models.generate_content(
+                    model=name, contents=user, config=types.GenerateContentConfig(**cfg)), CALL_TIMEOUT)
+            if models[0] != name:
+                models.remove(name)
+                models.insert(0, name)
+            print("compiled with", name)
+            return resp.text or ""
+        except Exception as e:
+            last = e
+            print(f"model {name} failed:", repr(e)[:200])
+    raise CompileError(f"all Gemini models failed: {last!r}"[:300])
+
+
+async def _ask_anthropic(user):
+    import anthropic
+    if "a" not in _clients:
+        _clients["a"] = anthropic.AsyncAnthropic(timeout=CALL_TIMEOUT, max_retries=1)
+    resp = await _clients["a"].messages.create(
+        model=MODEL, max_tokens=8000,
         system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
         output_config={"effort": EFFORT},
-        messages=[{"role": "user", "content": f"Rule text:\n{text}"}],
-    )
+        messages=[{"role": "user", "content": user}])
     if resp.stop_reason == "refusal":
         raise CompileError("refusal")
-    out = "".join(b.text for b in resp.content if b.type == "text")
-    return _validate(_extract_json(out))
+    return "".join(b.text for b in resp.content if b.type == "text")
+
+
+async def _compile_batch(items):
+    """items: list of (id, text). One model call for the whole batch (keeps free-tier request counts low)."""
+    user = "Rules:\n" + json.dumps([{"id": i, "text": t} for i, t in items], ensure_ascii=False, indent=1)
+    ask = _ask_gemini if PROVIDER == "gemini" else _ask_anthropic
+    last = None
+    for attempt in range(3):
+        try:
+            out = _extract_json(await ask(user))
+            by_id = {r.get("id"): r for r in out.get("rules", []) if isinstance(r, dict)}
+            result = {}
+            for i, t in items:
+                if i not in by_id:
+                    raise CompileError(f"missing rule {i}")
+                result[t] = _validate(by_id[i])
+            return result
+        except Exception as e:  # bad JSON, rate limit, timeout: retry with backoff
+            last = e
+            print("compile attempt failed:", repr(e)[:300])
+            await asyncio.sleep(1.0 * (attempt + 1))
+    raise CompileError(str(last))
 
 
 async def compile_text(text):
-    if text in _cache:
-        return _cache[text]
-    if text in _inflight:
-        return await _inflight[text]
-    fut = asyncio.get_running_loop().create_future()
-    _inflight[text] = fut
-    try:
-        last = None
-        for _ in range(2):
-            try:
-                rule = await _call(text)
-                _cache[text] = rule
-                fut.set_result(rule)
-                return rule
-            except (CompileError, json.JSONDecodeError, anthropic.APIError) as e:
-                last = e
-        raise CompileError(str(last))
-    except Exception as e:
-        if not fut.done():
-            fut.set_exception(e)
-            fut.exception()  # mark retrieved
-        raise
-    finally:
-        _inflight.pop(text, None)
+    if text not in _cache:
+        _cache.update(await _compile_batch([("R", text)]))
+    return _cache[text]
 
 
 async def compile_ruleset(rs):
     """Returns list of {id, priority, enabled, compiled}. Raises CompileError on any failure.
     Disabled rules are not compiled (they are skipped completely)."""
-    rules = rs.get("rules") or []
-    enabled = [r for r in rules if r.get("enabled")]
-    compiled = await asyncio.gather(*(compile_text(r["text"]) for r in enabled))
-    return [dict(id=r["id"], priority=r["priority"], enabled=True, compiled=c)
-            for r, c in zip(enabled, compiled)]
+    enabled = [r for r in (rs.get("rules") or []) if r.get("enabled")]
+    todo = [(r["id"], r["text"]) for r in enabled if r["text"] not in _cache]
+    if todo:
+        _cache.update(await _compile_batch(todo))
+    return [dict(id=r["id"], priority=r["priority"], enabled=True, compiled=_cache[r["text"]])
+            for r in enabled]
